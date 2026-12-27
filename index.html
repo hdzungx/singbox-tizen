@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#0f0e0d;color:#f4f1ea;font:28px sans-serif}
+.wrap{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:30px;box-sizing:border-box}
+.logo{width:110px;height:110px;fill:#f4f1ea}
+.brand{margin:0;font-size:52px}
+#screen{width:100%;display:flex;justify-content:center}
+.panel{width:960px;display:flex;flex-direction:column;gap:12px;background:#171614;border:1px solid #2e2b27;border-radius:12px;padding:28px 32px;box-sizing:border-box}
+.title{font-size:40px;font-weight:700}
+.sub{color:#8c857b;font-size:24px;line-height:1.4}
+.legend{color:#8c857b;font-size:22px}
+.status{min-height:30px;color:#ff5520;font-size:22px}
+.list{display:flex;flex-direction:column;gap:6px}
+.divider{height:2px;margin:8px 0;background:repeating-linear-gradient(90deg,#2e2b27 0 12px,transparent 12px 20px)}
+.row{display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:8px;border:2px solid transparent}
+.row:focus-within{background:#1f1d1a;border-color:#ff5520}
+.row:not(:focus-within) .act{display:none}
+.dot{width:28px;text-align:center;font-size:28px;flex-shrink:0}
+.dot.online{color:#10b981}
+.dot.offline,.dot.pending{color:#8c857b}
+.go{flex:1;min-width:0;text-align:left;background:transparent;border-color:transparent;padding:6px 8px}
+.go:focus{border-color:transparent;outline:none}
+.name{display:block;font-size:26px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.addr{display:block;color:#8c857b;font-size:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tag{font-size:18px;padding:2px 10px;border-radius:6px;flex-shrink:0;white-space:nowrap}
+.tag.saved{color:#10b981;border:1px solid #10b981}
+.tag.lan{color:#ff5520;border:1px solid #ff5520}
+button,input{font:inherit;color:#f4f1ea}
+button{padding:14px 24px;font-size:26px;border-radius:8px;border:3px solid #2e2b27;background:#191816;white-space:nowrap;flex-shrink:0}
+button:focus{outline:none;border-color:#ff5520}
+button.primary{background:#ff5520;border-color:#ff5520;color:#fff}
+button.primary:focus{border-color:#fff}
+button.danger{color:#ff4d4f}
+input{width:100%;padding:14px 18px;font-size:28px;border-radius:8px;border:3px solid #2e2b27;background:#191816;box-sizing:border-box}
+input:focus{outline:none;border-color:#ff5520}
+.err{color:#ff4d4f;font-size:24px}
+.spin{width:44px;height:44px;border-radius:50%;border:5px solid #2e2b27;border-top-color:#ff5520;animation:spin 1s linear infinite;align-self:center}
+@keyframes spin{to{transform:rotate(360deg)}}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <svg class="logo" viewBox="146 48 220 220" aria-hidden="true">
+    <rect x="146" y="48" width="220" height="220" rx="52" fill="#ff5520"/>
+    <ellipse cx="213" cy="208" rx="26" ry="20"/>
+    <ellipse cx="297" cy="190" rx="26" ry="20"/>
+    <path d="M225 108L323 87V190H309V122L239 137V208H225Z"/>
+  </svg>
+  <h1 class="brand">SingBox</h1>
+  <div id="screen"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SAVE_KEY = 'singbox-server';
+const MAX_SAVED = 10;
+const PORT = 3000;
+const SCAN_CONCURRENCY = 30;
+const SCAN_TIMEOUT = 1000;
+const AUTO_SCAN_ON_OPEN = true;
+const SLEEP_NOTE = 'Máy chủ online có thể mất 30 đến 60 giây để thức dậy.';
+
+let screen = 'home';
+let current = null;
+let checkRun = 0;
+let lanFound = [];
+let scanning = false;
+
+function h(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  props = props || {};
+  Object.keys(props).forEach(k => {
+    const v = props[k];
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = v;
+    else if (k.indexOf('on') === 0) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v);
+  });
+  const add = c => {
+    if (Array.isArray(c)) c.forEach(add);
+    else if (c !== null && c !== undefined && c !== false) {
+      n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    }
+  };
+  kids.forEach(add);
+  return n;
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function normalize(raw) {
+  let s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  const hostOnly = s.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
+  const isLan = /^(\d{1,3}\.){3}\d{1,3}$/.test(hostOnly) || hostOnly === 'localhost';
+  if (!/^https?:\/\//i.test(s)) s = (isLan ? 'http://' : 'https://') + s;
+  else if (isLan) s = s.replace(/^https:/i, 'http:');
+  try {
+    const u = new URL(s);
+    if (!u.port && u.protocol === 'http:') u.port = String(PORT);
+    return u.origin;
+  } catch (e) {
+    return '';
+  }
+}
+
+const defaultName = url => new URL(url).host;
+const waitTime = url => url.indexOf('https://') === 0 ? 90000 : 5000;
+
+function readSaved() {
+  const s = localStorage.getItem(SAVE_KEY);
+  if (!s) return [];
+  let v;
+  try { v = JSON.parse(s); } catch (e) { v = s; }
+  return Array.isArray(v) ? v : [v];
+}
+
+function loadSaved() {
+  const out = [];
+  readSaved().forEach(it => {
+    const url = normalize(typeof it === 'string' ? it : it && it.url);
+    if (!url || out.some(x => x.url === url)) return;
+    const name = it && typeof it === 'object' && it.name
+      ? String(it.name).slice(0, 40)
+      : defaultName(url);
+    out.push({ name, url });
+  });
+  return out.slice(0, MAX_SAVED);
+}
+
+function storeSaved(list) {
+  localStorage.setItem(SAVE_KEY, JSON.stringify(list.slice(0, MAX_SAVED)));
+}
+
+function upsertSaved(url, name) {
+  const list = loadSaved();
+  const i = list.findIndex(x => x.url === url);
+  const finalName = name || (i >= 0 ? list[i].name : defaultName(url));
+  if (i >= 0) list.splice(i, 1);
+  list.unshift({ name: finalName, url });
+  storeSaved(list);
+}
+
+function replaceSaved(oldUrl, url, name) {
+  const list = loadSaved()
+    .filter(x => x.url !== url || x.url === oldUrl)
+    .map(x => (x.url === oldUrl ? { name, url } : x));
+  storeSaved(list);
+}
+
+function removeSaved(url) {
+  storeSaved(loadSaved().filter(x => x.url !== url));
+}
+
+function ping(base, ms) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = v => { if (!done) { done = true; resolve(v); } };
+    const timer = setTimeout(() => finish(false), ms);
+    fetch(base + '/api/ping', { cache: 'no-store' })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { clearTimeout(timer); finish(Boolean(d && d.app === 'singbox')); })
+      .catch(() => { clearTimeout(timer); finish(false); });
+  });
+}
+
+async function pingRetry(base) {
+  if (await ping(base, 3000)) return true;
+  await sleep(500);
+  return ping(base, 3000);
+}
+
+async function waitFor(base, totalMs, t) {
+  const end = Date.now() + totalMs;
+  while (Date.now() < end) {
+    if (t.cancelled) return false;
+    if (await ping(base, 3000)) return !t.cancelled;
+    await sleep(2000);
+  }
+  return false;
+}
+
+function isPrivateIp(ip) {
+  return /^(\d{1,3}\.){3}\d{1,3}$/.test(ip)
+    && !/^(127\.|169\.254\.|0\.)/.test(ip);
+}
+
+function getIpFromSystemInfo() {
+  return new Promise(resolve => {
+    try {
+      tizen.systeminfo.getPropertyValue('WIFI_NETWORK', info => {
+        const ip = info && info.ipAddress ? String(info.ipAddress) : null;
+        resolve(ip && isPrivateIp(ip) ? ip : null);
+      }, () => resolve(null));
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+function getIpFromWebRtc() {
+  return new Promise(resolve => {
+    const Pc = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+    if (!Pc) return resolve(null);
+    let done = false;
+    let pc = null;
+    let timer = null;
+    const finish = ip => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (pc) pc.close(); } catch (e) {}
+      resolve(ip);
+    };
+    timer = setTimeout(() => finish(null), 2000);
+    try {
+      pc = new Pc({ iceServers: [] });
+      pc.createDataChannel('ip');
+      pc.onicecandidate = e => {
+        if (!e.candidate) return;
+        const m = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/.exec(e.candidate.candidate);
+        if (m && isPrivateIp(m[1])) finish(m[1]);
+      };
+      pc.createOffer()
+        .then(o => pc.setLocalDescription(o))
+        .catch(() => finish(null));
+    } catch (e) {
+      finish(null);
+    }
+  });
+}
+
+async function detectTvIp() {
+  return (await getIpFromSystemInfo()) || (await getIpFromWebRtc());
+}
+
+async function scanLan(t, prefixes) {
+  const hosts = [];
+  prefixes.forEach(p => {
+    for (let i = 1; i <= 254; i++) hosts.push('http://' + p + '.' + i + ':' + PORT);
+  });
+  const found = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < hosts.length && !t.cancelled) {
+      const base = hosts[next++];
+      if (await ping(base, SCAN_TIMEOUT)) found.push(base);
+    }
+  };
+  await Promise.all(Array.from({ length: SCAN_CONCURRENCY }, worker));
+  return t.cancelled ? [] : found;
+}
+
+function stopCurrent() {
+  if (current) current.cancelled = true;
+  current = null;
+  scanning = false;
+}
+
+function setStatus(text) {
+  const el = $('status');
+  if (el) el.textContent = text;
+}
+
+function navItems() {
+  const els = $('screen').querySelectorAll('button, input');
+  return Array.prototype.filter.call(els, el => el.offsetParent !== null && !el.disabled);
+}
+
+function rowOf(el) {
+  let n = el;
+  while (n && n !== document.body) {
+    if (n.classList && n.classList.contains('row')) return n;
+    n = n.parentNode;
+  }
+  return null;
+}
+
+function render(node) {
+  const s = $('screen');
+  s.textContent = '';
+  s.appendChild(node);
+  const items = navItems();
+  if (items.length) items[0].focus();
+}
+
+function focusRowByUrl(url) {
+  if (!url) return;
+  const row = document.querySelector('#screen .row[data-url="' + url + '"]');
+  const go = row && row.querySelector('.go');
+  if (go) go.focus();
+}
+
+function move(k) {
+  const cur = document.activeElement;
+  const row = rowOf(cur);
+
+  if (row && (k === 37 || k === 39)) {
+    const btns = Array.prototype.filter.call(row.querySelectorAll('button'), b => b.offsetParent !== null);
+    const i = btns.indexOf(cur);
+    const next = btns[i + (k === 39 ? 1 : -1)];
+    if (next) next.focus();
+    return;
+  }
+
+  const main = navItems().filter(b => !b.classList.contains('act'));
+  const base = row ? row.querySelector('.go') : cur;
+  const i = main.indexOf(base);
+  const dir = (k === 38 || k === 37) ? -1 : 1;
+  const j = i < 0 ? 0 : i + dir;
+  if (j < 0 || j >= main.length) return;
+  main[j].focus();
+  main[j].scrollIntoView({ block: 'nearest' });
+}
+
+function panel(title, sub, ...children) {
+  return h('div', { class: 'panel' },
+    h('div', { class: 'title', text: title }),
+    sub ? h('div', { class: 'sub', text: sub }) : null,
+    children);
+}
+
+function savedRow(name, url) {
+  const dot = h('span', { class: 'dot pending', text: '…' });
+  const go = h('button', { class: 'go', onclick: () => connectSaved(name, url) },
+    h('span', { class: 'name', text: name }),
+    h('span', { class: 'addr', text: url }));
+  const tag = h('span', { class: 'tag saved', text: 'đã lưu' });
+  const edit = h('button', { class: 'act', onclick: () => showAdd(name, url, url), text: 'Sửa' });
+  const del = h('button', { class: 'danger act', onclick: () => {
+    if (del.getAttribute('data-armed')) {
+      removeSaved(url);
+      showHome('Đã xóa ' + name);
+      return;
+    }
+    del.setAttribute('data-armed', '1');
+    del.textContent = 'Xác nhận?';
+  } }, 'Xóa');
+  return h('div', { class: 'row', 'data-url': url }, dot, go, tag, edit, del);
+}
+
+function lanRow(url) {
+  const dot = h('span', { class: 'dot pending', text: '…' });
+  const go = h('button', { class: 'go', onclick: () => connectUnsaved(url) },
+    h('span', { class: 'name', text: defaultName(url) }),
+    h('span', { class: 'addr', text: url }));
+  const tag = h('span', { class: 'tag lan', text: 'chưa lưu' });
+  const save = h('button', { class: 'act primary', onclick: () => saveLan(url), text: 'Lưu' });
+  return h('div', { class: 'row', 'data-url': url }, dot, go, tag, save);
+}
+
+async function checkAll(label) {
+  const run = ++checkRun;
+  const rows = Array.prototype.slice.call(document.querySelectorAll('#savedBox .row, #lanBox .row'));
+  if (!scanning) setStatus(label || 'Đang kiểm tra...');
+  rows.forEach(r => {
+    const d = r.querySelector('.dot');
+    d.className = 'dot pending';
+    d.textContent = '…';
+  });
+  await Promise.all(rows.map(async row => {
+    const ok = await pingRetry(row.getAttribute('data-url'));
+    if (run !== checkRun) return;
+    const d = row.querySelector('.dot');
+    d.className = 'dot ' + (ok ? 'online' : 'offline');
+    d.textContent = ok ? '●' : '○';
+  }));
+  if (run !== checkRun) return;
+  sortGroups();
+  if (scanning) return;
+  const online = rows.filter(r => r.querySelector('.dot.online')).length;
+  const offline = rows.length - online;
+  setStatus(!rows.length
+    ? 'Chưa có máy nào'
+    : 'Đã kiểm tra: ' + online + ' online' + (offline ? ', ' + offline + ' không phản hồi' : ''));
+}
+
+function sortGroups() {
+  const active = document.activeElement;
+  ['savedBox', 'lanBox'].forEach(id => {
+    const box = $(id);
+    if (!box) return;
+    Array.prototype.slice.call(box.children)
+      .map((r, i) => ({ r, i, k: r.querySelector('.dot.online') ? 0 : 1 }))
+      .sort((a, b) => a.k - b.k || a.i - b.i)
+      .forEach(x => box.appendChild(x.r));
+  });
+  if (active && active !== document.body && document.body.contains(active)) active.focus();
+}
+
+function showHome(note, keepUrl) {
+  stopCurrent();
+  screen = 'home';
+  const saved = loadSaved();
+  const savedUrls = saved.map(x => x.url);
+  const lanOnly = lanFound.filter(u => savedUrls.indexOf(u) < 0);
+  const empty = !saved.length && !lanOnly.length;
+
+  render(panel('Máy chủ', note || 'Chọn máy để kết nối',
+    h('div', { class: 'legend', text: '● online · ○ không phản hồi' }),
+    h('div', { class: 'status', id: 'status' }),
+    h('div', { class: 'list', id: 'savedBox' }, saved.map(x => savedRow(x.name, x.url))),
+    saved.length && lanOnly.length ? h('div', { class: 'divider' }) : null,
+    h('div', { class: 'list', id: 'lanBox' }, lanOnly.map(lanRow)),
+    empty ? h('div', { class: 'sub', text: 'Chưa có máy chủ. Bấm "Làm mới" hoặc "+ Thêm máy chủ".' }) : null,
+    h('button', { class: 'primary', onclick: () => showLan(), text: 'Làm mới' }),
+    h('button', { onclick: () => showAdd(), text: '+ Thêm máy chủ' }),
+    h('button', { onclick: () => showManual(), text: 'Nhập địa chỉ' })
+  ));
+  if (keepUrl) focusRowByUrl(keepUrl);
+  checkAll();
+}
+
+function startTask(title, sub, note) {
+  stopCurrent();
+  const t = { cancelled: false };
+  current = t;
+  screen = 'busy';
+  render(panel(title, '',
+    h('div', { class: 'spin' }),
+    h('div', { class: 'sub', id: 'busySub', text: sub }),
+    note ? h('div', { class: 'sub', text: note }) : null,
+    h('button', { onclick: () => cancelTask(), text: 'Hủy' })
+  ));
+  return t;
+}
+
+function cancelTask() {
+  stopCurrent();
+  showHome('Đã hủy');
+}
+
+function connectTo(url, name, save) {
+  if (save) upsertSaved(url, name);
+  location.assign(url + '/tv.html');
+}
+
+async function connectSaved(name, url) {
+  const t = startTask('Đang kết nối', name + ' · ' + url,
+    url.indexOf('https://') === 0 ? SLEEP_NOTE : '');
+  const ok = await waitFor(url, waitTime(url), t);
+  if (t.cancelled) return;
+  if (ok) return connectTo(url, name, true);
+  showFail(name, url, true);
+}
+
+async function connectUnsaved(url) {
+  const t = startTask('Đang kết nối', url,
+    url.indexOf('https://') === 0 ? SLEEP_NOTE : '');
+  const ok = await waitFor(url, waitTime(url), t);
+  if (t.cancelled) return;
+  if (ok) return connectTo(url, '', false);
+  showFail(defaultName(url), url, false);
+}
+
+function saveLan(url) {
+  upsertSaved(url);
+  lanFound = lanFound.filter(u => u !== url);
+  showHome('Đã lưu: ' + defaultName(url));
+}
+
+function showFail(name, url, isSaved) {
+  stopCurrent();
+  screen = 'fail';
+  const buttons = [
+    h('button', { class: 'primary', text: 'Thử lại',
+      onclick: () => (isSaved ? connectSaved(name, url) : connectUnsaved(url)) })
+  ];
+  if (isSaved) {
+    buttons.push(h('button', { text: 'Sửa địa chỉ', onclick: () => showAdd(name, url, url) }));
+  }
+  buttons.push(h('button', { text: 'Quay lại', onclick: () => showHome() }));
+  render(panel('Không kết nối được', name + ' · ' + url,
+    h('div', { class: 'sub', text: '• Kiểm tra máy chủ đã bật và cùng WiFi với TV' }),
+    h('div', { class: 'sub', text: '• Nếu IP đã đổi, bấm "Làm mới" để tìm lại' }),
+    buttons
+  ));
+}
+
+function showAdd(name, addr, oldUrl, err) {
+  stopCurrent();
+  screen = 'add';
+  const editing = Boolean(oldUrl);
+  render(panel(
+    editing ? 'Sửa máy chủ' : 'Thêm máy chủ',
+    editing
+      ? 'Đổi tên hoặc địa chỉ. Đổi địa chỉ sẽ kiểm tra lại trước khi lưu'
+      : 'Kiểm tra máy chủ trước khi lưu',
+    h('input', {
+      id: 'addName', placeholder: 'Tên, ví dụ: Phòng khách', maxlength: '40',
+      autocomplete: 'off', value: name || '',
+      onkeydown: e => { if (e.keyCode === 13) $('addAddr').focus(); }
+    }),
+    h('input', {
+      id: 'addAddr', placeholder: '192.168.1.10:3000 hoặc tên-miền.com',
+      autocomplete: 'off', value: addr || '',
+      onkeydown: e => { if (e.keyCode === 13) saveAdd(oldUrl || null); }
+    }),
+    h('button', { class: 'primary', onclick: () => saveAdd(oldUrl || null),
+      text: editing ? 'Lưu thay đổi' : 'Kiểm tra và lưu' }),
+    h('button', { onclick: () => showHome(), text: 'Quay lại' }),
+    err ? h('div', { class: 'err', text: err }) : null
+  ));
+}
+
+async function saveAdd(oldUrl) {
+  const rawAddr = $('addAddr').value;
+  const rawName = $('addName').value.trim().slice(0, 40);
+  const url = normalize(rawAddr);
+  if (!url) return showAdd(rawName, rawAddr, oldUrl, 'Địa chỉ không hợp lệ');
+
+  const name = rawName || defaultName(url);
+
+  if (oldUrl && oldUrl === url) {
+    replaceSaved(oldUrl, url, name);
+    return showHome('Đã cập nhật: ' + name);
+  }
+
+  const t = startTask('Đang kiểm tra', url,
+    url.indexOf('https://') === 0 ? SLEEP_NOTE : '');
+  const ok = await waitFor(url, waitTime(url), t);
+  if (t.cancelled) return;
+  if (ok) {
+    lanFound = lanFound.filter(u => u !== url);
+    if (oldUrl) replaceSaved(oldUrl, url, name);
+    else upsertSaved(url, name);
+    return showHome((oldUrl ? 'Đã cập nhật: ' : 'Đã lưu: ') + name);
+  }
+  showAdd(rawName, rawAddr, oldUrl, 'Không kết nối được ' + url + ', chưa lưu');
+}
+
+function showManual(value, err) {
+  stopCurrent();
+  screen = 'manual';
+  render(panel('Nhập địa chỉ', 'Kết nối một lần, không lưu máy này',
+    h('input', {
+      id: 'addr', placeholder: '192.168.1.10:3000 hoặc tên-miền.com',
+      autocomplete: 'off', value: value || '',
+      onkeydown: e => { if (e.keyCode === 13) connectManual(); }
+    }),
+    h('button', { class: 'primary', onclick: () => connectManual(), text: 'Kết nối' }),
+    h('button', { onclick: () => showHome(), text: 'Quay lại' }),
+    err ? h('div', { class: 'err', text: err }) : null
+  ));
+}
+
+async function connectManual() {
+  const raw = $('addr').value;
+  const url = normalize(raw);
+  if (!url) return showManual(raw, 'Địa chỉ không hợp lệ');
+
+  const t = startTask('Đang kiểm tra', url,
+    url.indexOf('https://') === 0 ? SLEEP_NOTE : '');
+  const ok = await waitFor(url, waitTime(url), t);
+  if (t.cancelled) return;
+  if (ok) return connectTo(url, '', false);
+  showManual(raw, 'Không kết nối được ' + url);
+}
+
+async function showLan() {
+  if (scanning) return;
+  stopCurrent();
+  const t = { cancelled: false };
+  current = t;
+  scanning = true;
+  setStatus('Đang quét và làm mới...');
+
+  const tvIp = await detectTvIp();
+  if (t.cancelled) return;
+
+  if (!tvIp) {
+    scanning = false;
+    current = null;
+    lanFound = [];
+    return showHome('Không đọc được IP của TV nên không quét được mạng. Dùng "Nhập địa chỉ" hoặc "+ Thêm máy chủ".');
+  }
+
+  const subnet = tvIp.split('.').slice(0, 3).join('.');
+  const found = await scanLan(t, [subnet]);
+  if (t.cancelled) return;
+
+  const keep = rowOf(document.activeElement);
+  const keepUrl = keep ? keep.getAttribute('data-url') : null;
+
+  scanning = false;
+  current = null;
+  lanFound = found;
+
+  showHome(found.length
+    ? 'Tìm thấy ' + found.length + ' máy chủ trong mạng ' + subnet + '.x'
+    : 'Không thấy máy chủ nào trong mạng ' + subnet + '.x', keepUrl);
+}
+
+function cancelScan() {
+  stopCurrent();
+  showHome('Đã hủy quét LAN');
+}
+
+function exitApp() {
+  try { tizen.application.getCurrentApplication().exit(); } catch (e) {}
+}
+
+document.addEventListener('keydown', e => {
+  const k = e.keyCode;
+  const typing = document.activeElement && document.activeElement.tagName === 'INPUT';
+
+  if ((k === 37 || k === 39) && typing) return;
+
+  if (k === 37 || k === 38 || k === 39 || k === 40) {
+    e.preventDefault();
+    move(k);
+  } else if (k === 10009 || k === 27) {
+    e.preventDefault();
+    if (scanning) return cancelScan();
+    if (screen === 'busy') return cancelTask();
+    if (screen === 'home') return exitApp();
+    showHome();
+  }
+});
+
+showHome();
+if (AUTO_SCAN_ON_OPEN) showLan();
+</script>
+</body>
+</html>
